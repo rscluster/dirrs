@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest a new scan option, tree model field or rendering improvement
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What directory traversal or rendering use case is not covered today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the expected option, model field or rendering behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: examples
+    attributes:
+      label: Examples
+      description: Include a sample directory layout and the expected output or model.
+      render: text
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Project constraints
+      options:
+        - label: The request can be implemented with pure std, no external dependencies, read-only filesystem access and no unsafe code.
+          required: true

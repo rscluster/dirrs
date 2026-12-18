@@ -1,0 +1,22 @@
+# Copyright (C) 2026 x@xscriptor.com
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "dirrs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["xscriptor <x@xscriptor.com>"]
+description = "Directory tree scanning and rendering"
+rust-version = "1.97.0"
+readme = "README.md"
+keywords = ["directory", "tree", "filesystem", "walk"]
+categories = ["filesystem", "command-line-utilities"]
+documentation = "https://docs.rs/dirrs"
+repository = "https://github.com/rscluster/dirrs"
+
+[lib]
+name = "dirrs"
+path = "src/lib.rs"
+
+[dependencies]

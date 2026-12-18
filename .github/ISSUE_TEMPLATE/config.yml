@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/rscluster/dirrs/security/advisories/new
+    about: Report security issues privately.
+  - name: Documentation
+    url: https://github.com/rscluster/dirrs/blob/main/docs/README.md
+    about: Read the English and Spanish documentation before opening an issue.

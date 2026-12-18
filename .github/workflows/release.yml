@@ -1,0 +1,49 @@
+name: Publish to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag pointing at the main commit to publish (for example v0.1.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish crate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag syntax
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release commit and crate version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "The tag must point to the main commit that started this workflow."
+            exit 1
+          fi
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          version = re.search(r'^version = "([^"]+)"$', Path("Cargo.toml").read_text(), re.M)[1]
+          if f"v{version}" != os.environ["RELEASE_TAG"]:
+              raise SystemExit("Tag and Cargo.toml version must match")
+          PY
+      - run: rustup toolchain install 1.97.0 --profile minimal
+      - run: cargo +1.97.0 test --locked
+      - run: cargo +1.97.0 package --locked
+      - run: cargo +1.97.0 publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

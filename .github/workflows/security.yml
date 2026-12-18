@@ -1,0 +1,34 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Verify dependency-free crate
+        run: |
+          deps="$(cargo +stable tree --locked --edges normal,build,dev --prefix none | tail -n +2)"
+          if [ -n "$deps" ]; then
+            echo "dirrs must not have external dependencies:"
+            echo "$deps"
+            exit 1
+          fi
+      - run: cargo +stable install --locked cargo-audit
+      - name: Run RustSec audit
+        run: cargo +stable audit

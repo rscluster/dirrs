@@ -1,0 +1,85 @@
+# Development
+
+## Toolchain
+
+- Rust 1.97.0 (edition 2024).
+- Standard `cargo` commands; no external build tools or dependencies.
+- The crate must remain pure `std`, without file writes, network access or
+  unsafe code.
+
+## Repository layout
+
+```text
+dirrs/
+├── .github/
+│   ├── dependabot.yml
+│   ├── ISSUE_TEMPLATE/
+│   ├── pull_request_template.md
+│   └── workflows/
+│       ├── ci.yml
+│       ├── release.yml
+│       └── security.yml
+├── CHANGELOG.md
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── Cargo.lock
+├── Cargo.toml
+├── LICENSE
+├── README.md
+├── SECURITY.md
+├── docs/
+│   ├── README.md
+│   ├── en/
+│   └── es/
+├── examples/
+│   └── tree.rs
+├── scripts/
+│   └── ci.sh
+└── src/
+    ├── lib.rs
+    ├── render.rs
+    └── scan.rs
+```
+
+- `src/lib.rs` exports modules and re-exports the public API.
+- `src/scan.rs` owns `Options`, `Metadata`, `Stats`, `ScanError`, `EntryKind`,
+  `Entry`, `Tree`, `MAX_DEPTH` and `scan`.
+- `src/render.rs` owns `Connectors` and `render_text`; it never touches the
+  filesystem.
+- Unit tests live in inline `#[cfg(test)] mod tests` blocks in the module they
+  exercise.
+
+## Local checks
+
+Run the local validation script before publishing:
+
+```bash
+bash scripts/ci.sh
+```
+
+It runs formatting, Clippy, tests, package verification, the zero-dependency
+check and the RustSec audit when `cargo-audit` is installed. The individual
+commands are:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo package --locked --allow-dirty
+```
+
+Additional useful commands:
+
+```bash
+cargo run --example tree -- .
+cargo doc --no-deps --open
+```
+
+## Conventions
+
+- Keep `scan` read-only and never follow symbolic links.
+- Keep entry ordering deterministic (sort by file name).
+- Keep `render_text` free of IO so it can be reused with owned trees.
+- Keep the crate dependency-free and panic-free on unusual file names.
+- Update English and Spanish documentation together.
+- Add unit tests for new options and edge cases in the owning module.
