@@ -41,6 +41,7 @@ dirrs/
     ├── platform/
     │   ├── mod.rs
     │   ├── unix/mod.rs
+    │   ├── macos/mod.rs
     │   ├── windows/mod.rs
     │   └── fallback.rs
     ├── render.rs
@@ -55,10 +56,14 @@ dirrs/
 - `src/platform/<os>/` contiene las reglas específicas del sistema de archivos
   del SO (detección de entradas ocultas) y expone los mismos helpers por
   backend; `platform/mod.rs` selecciona el backend del target con un fallback
-  portable. Scanner y renderer se mantienen independientes del SO.
+  portable. Scanner y renderer se mantienen independientes del SO. Linux y
+  otros Unix usan `unix/` (nombres con punto), macOS usa `macos/` (nombres con
+  punto y la bandera `UF_HIDDEN` que asigna `chflags hidden`) y Windows usa
+  `windows/` (nombres con punto y `FILE_ATTRIBUTE_HIDDEN`).
 - Los tests unitarios viven en bloques inline `#[cfg(test)] mod tests` en el
-  módulo que prueban; el comportamiento específico de Windows se prueba bajo
-  `#[cfg(target_os = "windows")]`.
+  módulo que prueban; el comportamiento específico de macOS y Windows se prueba
+  dentro de sus módulos de plataforma bajo la compuerta del target
+  correspondiente.
 
 ## Comprobaciones locales
 

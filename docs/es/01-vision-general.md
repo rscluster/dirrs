@@ -18,9 +18,10 @@ El crate es una librería `std` pura:
 
 - Escanea recursivamente un directorio en un `Tree` propio cuyas entradas se
   ordenan de forma determinista por nombre de archivo.
-- Soporta entradas ocultas, modo solo directorios, tamaños de archivo y
-  totales recursivos de directorios, metadatos portables, un máximo de
-  entradas y nombres de directorios a omitir provistos por quien llama
+- Soporta entradas ocultas (nombres con punto, más el atributo oculto en
+  Windows y la bandera `UF_HIDDEN` en macOS), modo solo directorios, tamaños de
+  archivo y totales recursivos de directorios, metadatos portables, un máximo
+  de entradas y nombres de directorios a omitir provistos por quien llama
   mediante `Options`.
 - Guarda para cada entrada su nombre, ruta completa, ruta relativa a la raíz
   con separador `/`, tipo, tamaño opcional, metadatos portables opcionales,

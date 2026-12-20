@@ -20,7 +20,8 @@ pub const MAX_DEPTH: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Options {
     /// Include hidden entries: names starting with `.` and, on Windows, entries
-    /// with the filesystem hidden attribute.
+    /// with the filesystem hidden attribute, or, on macOS, entries with the
+    /// `UF_HIDDEN` flag.
     pub hidden: bool,
     /// List directories only, omitting files and symbolic links.
     pub dirs_only: bool,

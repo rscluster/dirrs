@@ -17,8 +17,9 @@ The crate is a pure `std` library:
 
 - Recursively scans a directory into an owned `Tree` whose entries are sorted
   deterministically by file name.
-- Supports hidden entries, directories-only mode, file and recursive
-  directory sizes, portable metadata, a maximum entry count and
+- Supports hidden entries (dot-prefixed names, plus the hidden attribute on
+  Windows and the `UF_HIDDEN` flag on macOS), directories-only mode, file and
+  recursive directory sizes, portable metadata, a maximum entry count and
   caller-provided directory names to skip through `Options`.
 - Stores for each entry its name, full path, `/`-separated path relative to
   the root, kind, optional size, optional portable metadata, optional symlink

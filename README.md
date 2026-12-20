@@ -16,8 +16,10 @@ or uses the network.
 ## Features
 
 - Recursive directory scanning with deterministic sorting by file name.
-- Configurable options: hidden entries, directories only, file and recursive
-  directory sizes, portable metadata, entry limit and skipped directory names.
+- Configurable options: hidden entries (dot-prefixed names everywhere, plus the
+  hidden attribute on Windows and the `UF_HIDDEN` flag on macOS), directories
+  only, file and recursive directory sizes, portable metadata, entry limit and
+  skipped directory names.
 - Symbolic links are reported as entries without being followed.
 - Owned `Tree` / `Entry` model with full and root-relative paths, kinds,
   sizes, portable metadata, symlink targets, recursive `Stats` and non-fatal
