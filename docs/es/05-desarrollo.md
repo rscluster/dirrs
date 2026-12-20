@@ -38,6 +38,11 @@ dirrs/
 │   └── ci.sh
 └── src/
     ├── lib.rs
+    ├── platform/
+    │   ├── mod.rs
+    │   ├── unix/mod.rs
+    │   ├── windows/mod.rs
+    │   └── fallback.rs
     ├── render.rs
     └── scan.rs
 ```
@@ -47,8 +52,13 @@ dirrs/
   `Entry`, `Tree`, `MAX_DEPTH` y `scan`.
 - `src/render.rs` posee `Connectors` y `render_text`; nunca toca el sistema de
   archivos.
+- `src/platform/<os>/` contiene las reglas específicas del sistema de archivos
+  del SO (detección de entradas ocultas) y expone los mismos helpers por
+  backend; `platform/mod.rs` selecciona el backend del target con un fallback
+  portable. Scanner y renderer se mantienen independientes del SO.
 - Los tests unitarios viven en bloques inline `#[cfg(test)] mod tests` en el
-  módulo que prueban.
+  módulo que prueban; el comportamiento específico de Windows se prueba bajo
+  `#[cfg(target_os = "windows")]`.
 
 ## Comprobaciones locales
 

@@ -54,7 +54,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-- `hidden` includes names that start with `.`.
+- `hidden` includes names that start with `.` and, on Windows, entries marked
+  with the filesystem hidden attribute.
 - `dirs_only` lists directories only; files and symlinks are omitted.
 - `include_sizes` populates `Entry::size` with file bytes and recursive totals
   for directories.

@@ -9,6 +9,7 @@
 //! writes files or uses the network.
 #![forbid(unsafe_code)]
 
+mod platform;
 pub mod render;
 pub mod scan;
 
