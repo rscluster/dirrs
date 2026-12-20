@@ -7,9 +7,12 @@ All notable changes to this project are documented in this file.
 ### Changed
 
 - Platform-specific filesystem rules now live under `src/platform/<os>/`
-  (`unix`, `windows` and a portable fallback). On Windows, entries with the
-  filesystem hidden attribute are skipped unless `Options::hidden` is set, and
-  directory junctions are reported as symlinks without being followed.
+  (`unix`, `macos`, `windows` and a portable fallback). On Windows, entries
+  with the filesystem hidden attribute are skipped unless `Options::hidden` is
+  set, and directory junctions are reported as symlinks without being followed.
+  On macOS, entries with the `UF_HIDDEN` flag (`chflags hidden`) are skipped
+  unless `Options::hidden` is set; dot-prefixed names remain hidden on all
+  platforms.
 
 ## [0.1.0] - 2026-12-18
 
