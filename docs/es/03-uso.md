@@ -55,7 +55,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-- `hidden` incluye nombres que empiezan con `.`.
+- `hidden` incluye nombres que empiezan con `.` y, en Windows, entradas marcadas
+  con el atributo de oculto del sistema de archivos.
 - `dirs_only` lista solo directorios; archivos y enlaces se omiten.
 - `include_sizes` completa `Entry::size` con bytes de archivos y totales
   recursivos para directorios.

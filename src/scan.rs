@@ -19,7 +19,8 @@ pub const MAX_DEPTH: usize = 64;
 /// Options controlling [`scan`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Options {
-    /// Include hidden entries whose name starts with `.`.
+    /// Include hidden entries: names starting with `.` and, on Windows, entries
+    /// with the filesystem hidden attribute.
     pub hidden: bool,
     /// List directories only, omitting files and symbolic links.
     pub dirs_only: bool,
@@ -338,7 +339,7 @@ fn scan_dir(dir: &Path, relative_prefix: &str, depth: usize, state: &mut State<'
             break;
         }
         let name = dir_entry.file_name().to_string_lossy().to_string();
-        if !state.options.hidden && name.starts_with('.') {
+        if !state.options.hidden && crate::platform::is_hidden(&name, &dir_entry) {
             continue;
         }
         let file_type = match dir_entry.file_type() {
@@ -635,6 +636,69 @@ mod tests {
             message: "permission denied".to_string(),
         };
         assert_eq!(error.to_string(), "/tmp/x: permission denied");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skips_attribute_hidden_entries_unless_requested() {
+        let dir = temp_dir("hidden-attr");
+        fs::write(dir.join("visible.txt"), "visible").expect("write visible");
+        let hidden = dir.join("hidden.txt");
+        fs::write(&hidden, "hidden").expect("write hidden");
+        let status = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(&hidden)
+            .status()
+            .expect("run attrib");
+        assert!(status.success(), "attrib +h failed");
+
+        let tree = scan(&dir, &Options::default()).expect("scan");
+        let names: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["visible.txt"]);
+
+        let options = Options {
+            hidden: true,
+            ..Options::default()
+        };
+        let tree = scan(&dir, &options).expect("scan hidden");
+        let names: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["hidden.txt", "visible.txt"]);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_junctions_without_following_them() {
+        let dir = sample_tree();
+        let junction = dir.join("junction-to-src");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(dir.join("src"))
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let tree = scan(&dir, &Options::default()).expect("scan");
+        let link = tree
+            .entries
+            .iter()
+            .find(|entry| entry.name == "junction-to-src")
+            .expect("junction entry");
+        assert_eq!(link.kind, EntryKind::Symlink);
+        assert!(link.is_symlink());
+        assert!(link.children.is_empty());
+        assert!(link.target.is_some());
+        fs::remove_dir(&junction).expect("remove junction");
+        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(unix)]

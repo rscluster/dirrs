@@ -37,8 +37,9 @@ pub fn scan(root: &Path, options: &Options) -> std::io::Result<Tree>;
 
 `scan` devuelve error cuando `root` no existe, no es un directorio o no se
 puede leer. Las entradas hijas se ordenan por nombre de archivo con orden de
-`OsString`. Las entradas ocultas se omiten salvo que `options.hidden` sea
-verdadero; los nombres de directorio presentes en `options.skip_dirs` se
+`OsString`. Las entradas ocultas (nombres que empiezan con `.` en cualquier sistema y, en
+Windows, el atributo de archivo oculto) se omiten salvo que `options.hidden`
+sea verdadero; los nombres de directorio presentes en `options.skip_dirs` se
 omiten. `options.dirs_only` conserva solo directorios (archivos y enlaces se
 omiten). `options.include_sizes` lee metadatos y completa `Entry::size` con
 bytes de archivos y totales recursivos para directorios.
@@ -48,7 +49,8 @@ bytes de archivos y totales recursivos para directorios.
 
 Los enlaces simbólicos no se siguen: producen entradas `EntryKind::Symlink`, su
 `target` se completa con `read_link` cuando está disponible y `children` queda
-vacío. Los directorios más allá de `MAX_DEPTH` niveles y los directorios hijos
+vacío. En Windows, las uniones de directorio (junctions) y los enlaces
+simbólicos se reportan igual sin descender a sus destinos. Los directorios más allá de `MAX_DEPTH` niveles y los directorios hijos
 ilegibles no producen hijos; el truncado por profundidad marca
 `Tree::truncated`. Los errores no fatales (directorios hijos ilegibles,
 metadatos de hijos fallidos o lectura de destino de enlace fallida) se
