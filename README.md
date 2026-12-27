@@ -9,29 +9,45 @@
 Directory tree scanning and text rendering for Rust.
 
 `dirrs` is a pure `std` library with no external dependencies and
-`#![forbid(unsafe_code)]`. It reads directory entries, builds an owned tree
-model and renders it with Unicode or ASCII connectors. It never writes files
-or uses the network.
+`#![forbid(unsafe_code)]`. It reads directory entries and builds an owned tree
+model with `scan`, or streams entries with `visit`, and renders trees with
+Unicode or ASCII connectors via `render_text` and `render_text_with`. It never
+writes files or uses the network.
 
 ## Features
 
-- Recursive directory scanning with deterministic sorting by file name.
+- Recursive directory scanning with deterministic sorting: file name ascending
+  by default, optional size descending or modification time newest first, and
+  optional directories-first grouping (`SortBy`, `dirs_first`).
 - Configurable options: hidden entries (dot-prefixed names everywhere, plus the
   hidden attribute on Windows and the `UF_HIDDEN` flag on macOS), directories
-  only, file and recursive directory sizes, portable metadata, entry limit and
-  skipped directory names.
-- Symbolic links are reported as entries without being followed.
+  only, file and recursive directory sizes, portable metadata, limits
+  (`max_entries`, `max_files`, `max_depth`), skipped directory names,
+  extension and glob name filters (include/exclude), inclusive file size
+  bounds and optional symlink following.
+- Symbolic links are reported as entries with their targets and are not
+  followed by default. With `follow_symlinks`, links are classified by their
+  target, retain their target path, and directory cycles are reported as
+  non-fatal `ScanError` values instead of recursing.
 - Owned `Tree` / `Entry` model with full and root-relative paths, kinds,
-  sizes, portable metadata, symlink targets, recursive `Stats` and non-fatal
-  `ScanError` entries.
+  sizes, portable metadata, symlink targets, recursive `Stats`, non-fatal
+  `ScanError` entries and truncation reasons (`truncated_by: Option<Truncation>`).
+- Streaming `visit` API with pre-order `VisitEntry` callbacks and a
+  `WalkSummary` (count, stats, truncation, root metadata and errors); it shares
+  filtering, sorting, limits, symlink handling and error collection with
+  `scan`, and does not provide recursive directory sizes.
+- `Tree` helpers: `iter()` / `TreeIter`, `IntoIterator for &Tree`, `files()`,
+  `directories()`, `symlinks()`, `find(relative)` and `extension_counts()`.
 - Portable metadata (`Metadata`) for the root and every entry: byte length,
   read-only flag and optional modified/accessed/created timestamps.
 - Directory helpers and recursive totals (`Entry::stats`, `Entry::total_size`,
   `Tree::stats`, `Tree::max_depth`).
-- Text rendering with Unicode box-drawing or ASCII connectors and a
-  truncation marker when the entry limit is reached; metadata is returned as
-  data for callers to render.
-- Internal safety bound (`MAX_DEPTH = 64`) and read-only behavior.
+- Text rendering with Unicode box-drawing or ASCII connectors, configurable
+  root label, root/size visibility, `SizeFormat::{Human, Bytes}`, directories-
+  first grouping and a truncation marker when entries were omitted; metadata
+  is returned as data for callers to render.
+- Default depth bound (`Options::max_depth` defaults to `Some(MAX_DEPTH)` with
+  `MAX_DEPTH = 64`; `None` means unlimited) and read-only behavior.
 - Bilingual documentation in English and Spanish.
 
 ## Installation
@@ -61,12 +77,12 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Configure hidden entries, file sizes, limits and skipped directories:
+Configure hidden entries, sizes, limits, filters and ordering:
 
 ```rust
 use std::path::Path;
 
-use dirrs::{Connectors, Options, render_text, scan};
+use dirrs::{Connectors, Options, SortBy, render_text, scan};
 
 fn main() -> std::io::Result<()> {
     let options = Options {
@@ -75,7 +91,13 @@ fn main() -> std::io::Result<()> {
         include_sizes: true,
         include_metadata: true,
         max_entries: Some(500),
+        max_files: Some(200),
+        max_depth: Some(8),
         skip_dirs: vec!["target".to_string(), "node_modules".to_string()],
+        exclude_names: vec!["*.tmp".to_string()],
+        sort: SortBy::Size,
+        dirs_first: true,
+        ..Options::default()
     };
     let tree = scan(Path::new("."), &options)?;
     assert!(tree.count <= 500);
@@ -86,18 +108,46 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+Stream entries without building a tree:
+
+```rust
+use std::path::Path;
+
+use dirrs::{Options, visit};
+
+fn main() -> std::io::Result<()> {
+    let summary = visit(Path::new("."), &Options::default(), |entry| {
+        let indent = "  ".repeat(entry.depth.saturating_sub(1));
+        println!("{indent}{}", entry.name);
+    })?;
+    println!(
+        "{} entries, truncated: {} ({:?})",
+        summary.count, summary.truncated, summary.truncated_by
+    );
+    Ok(())
+}
+```
+
 ## API
 
 - `scan(root: &Path, options: &Options) -> io::Result<Tree>`
+- `visit(root: &Path, options: &Options, visitor) -> io::Result<WalkSummary>`
 - `render_text(tree: &Tree, connectors: Connectors) -> String`
-- `Tree { root, entries, count, truncated, metadata, errors }`
+- `render_text_with(tree: &Tree, options: &RenderOptions) -> String`
+- `format_size(bytes: u64, format: SizeFormat) -> String`
+- `Tree { root, entries, count, truncated, truncated_by, metadata, errors }`
 - `Entry { name, path, relative, kind, size, metadata, target, children }`
 - `EntryKind::{Directory, File, Symlink}` with `as_str()`
+- `SortBy::{Name, Size, Modified}`
+- `Truncation::{Entries, Files, Depth}` with `as_str()`
+- `VisitEntry` and `WalkSummary` for streaming traversal
 - `Metadata { len, readonly, modified, accessed, created }`
 - `Stats { files, directories, symlinks, bytes }`
 - `ScanError { path, kind, message }`
-- `Options { hidden, dirs_only, include_sizes, include_metadata, max_entries, skip_dirs }`
+- `Options { hidden, dirs_only, include_sizes, include_metadata, max_entries, max_files, max_depth, skip_dirs, include_extensions, exclude_extensions, include_names, exclude_names, min_size, max_size, sort, dirs_first, follow_symlinks }`
 - `Connectors::{Unicode, Ascii}`
+- `RenderOptions { connectors, root_label, show_root, show_sizes, size_format, dirs_first }`
+- `SizeFormat::{Human, Bytes}`
 - `MAX_DEPTH`
 
 ## Documentation

@@ -15,6 +15,45 @@ pub enum Connectors {
     Ascii,
 }
 
+/// Size formatting used by [`RenderOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeFormat {
+    /// Binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+    #[default]
+    Human,
+    /// Raw bytes with a `B` suffix.
+    Bytes,
+}
+
+/// Options controlling [`render_text_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub connectors: Connectors,
+    /// Custom root label; `None` uses the scanned root path.
+    pub root_label: Option<String>,
+    /// Print the root label line before the entries.
+    pub show_root: bool,
+    /// Print sizes for entries that carry a size.
+    pub show_sizes: bool,
+    pub size_format: SizeFormat,
+    /// Show directories before files at every level, preserving the existing
+    /// order inside each group.
+    pub dirs_first: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            connectors: Connectors::Unicode,
+            root_label: None,
+            show_root: true,
+            show_sizes: true,
+            size_format: SizeFormat::Human,
+            dirs_first: false,
+        }
+    }
+}
+
 struct Glyphs {
     branch: &'static str,
     last: &'static str,
@@ -40,21 +79,61 @@ const ASCII: Glyphs = Glyphs {
 /// entry. File sizes are included when populated by [`crate::scan()`] and a
 /// truncation marker is appended when the tree was truncated.
 pub fn render_text(tree: &Tree, connectors: Connectors) -> String {
-    let glyphs = match connectors {
+    render_text_with(
+        tree,
+        &RenderOptions {
+            connectors,
+            ..RenderOptions::default()
+        },
+    )
+}
+
+/// Renders `tree` using configurable labels, sizes and directory ordering.
+pub fn render_text_with(tree: &Tree, options: &RenderOptions) -> String {
+    let glyphs = match options.connectors {
         Connectors::Unicode => &UNICODE,
         Connectors::Ascii => &ASCII,
     };
-    let mut output = tree.root.display().to_string();
-    render_entries(&tree.entries, "", glyphs, &mut output);
+    let mut output = String::new();
+    if options.show_root {
+        output.push_str(
+            &options
+                .root_label
+                .clone()
+                .unwrap_or_else(|| tree.root.display().to_string()),
+        );
+    }
+    render_entries(&tree.entries, "", glyphs, options, &mut output);
+    if !options.show_root && output.starts_with('\n') {
+        output.remove(0);
+    }
     if tree.truncated {
         output.push_str(&format!("\n... truncated at {} entries", tree.count));
     }
     output
 }
 
-fn render_entries(entries: &[Entry], prefix: &str, glyphs: &Glyphs, output: &mut String) {
-    for (index, entry) in entries.iter().enumerate() {
-        let last = index + 1 == entries.len();
+/// Formats a byte count according to [`SizeFormat`].
+pub fn format_size(bytes: u64, format: SizeFormat) -> String {
+    match format {
+        SizeFormat::Human => human_bytes(bytes),
+        SizeFormat::Bytes => format!("{bytes} B"),
+    }
+}
+
+fn render_entries(
+    entries: &[Entry],
+    prefix: &str,
+    glyphs: &Glyphs,
+    options: &RenderOptions,
+    output: &mut String,
+) {
+    let mut ordered: Vec<&Entry> = entries.iter().collect();
+    if options.dirs_first {
+        ordered.sort_by_key(|entry| !entry.is_dir());
+    }
+    for (index, entry) in ordered.iter().enumerate() {
+        let last = index + 1 == ordered.len();
         let connector = if last { glyphs.last } else { glyphs.branch };
         output.push('\n');
         output.push_str(prefix);
@@ -63,8 +142,10 @@ fn render_entries(entries: &[Entry], prefix: &str, glyphs: &Glyphs, output: &mut
         if let Some(target) = &entry.target {
             output.push_str(&format!(" -> {}", target.display()));
         }
-        if let Some(size) = entry.size {
-            output.push_str(&format!("  ({})", human_bytes(size)));
+        if options.show_sizes
+            && let Some(size) = entry.size
+        {
+            output.push_str(&format!("  ({})", format_size(size, options.size_format)));
         }
         if !entry.children.is_empty() {
             let child_prefix = if last {
@@ -72,7 +153,7 @@ fn render_entries(entries: &[Entry], prefix: &str, glyphs: &Glyphs, output: &mut
             } else {
                 format!("{prefix}{}", glyphs.vertical)
             };
-            render_entries(&entry.children, &child_prefix, glyphs, output);
+            render_entries(&entry.children, &child_prefix, glyphs, options, output);
         }
     }
 }
@@ -141,6 +222,7 @@ mod tests {
             ],
             count: 4,
             truncated: false,
+            truncated_by: None,
             metadata: None,
             errors: Vec::new(),
         };
@@ -162,6 +244,7 @@ mod tests {
             entries: Vec::new(),
             count: 0,
             truncated: true,
+            truncated_by: None,
             metadata: None,
             errors: Vec::new(),
         };
@@ -172,12 +255,53 @@ mod tests {
     }
 
     #[test]
+    fn supports_render_options() {
+        let tree = Tree {
+            root: std::path::PathBuf::from("/tmp/demo"),
+            entries: vec![
+                node("z.txt", "z.txt", EntryKind::File, Some(5), Vec::new()),
+                node("dir", "dir", EntryKind::Directory, None, Vec::new()),
+            ],
+            count: 2,
+            truncated: false,
+            truncated_by: None,
+            metadata: None,
+            errors: Vec::new(),
+        };
+        let rendered = render_text_with(
+            &tree,
+            &RenderOptions {
+                connectors: Connectors::Ascii,
+                root_label: Some("demo".to_string()),
+                show_root: true,
+                show_sizes: true,
+                size_format: SizeFormat::Bytes,
+                dirs_first: true,
+            },
+        );
+        assert!(rendered.starts_with("demo\n"), "{rendered}");
+        assert!(rendered.contains("|-- dir"), "{rendered}");
+        assert!(rendered.contains("`-- z.txt  (5 B)"), "{rendered}");
+
+        let hidden_root = render_text_with(
+            &tree,
+            &RenderOptions {
+                show_root: false,
+                show_sizes: false,
+                ..RenderOptions::default()
+            },
+        );
+        assert!(!hidden_root.starts_with('\n'), "{hidden_root}");
+        assert!(!hidden_root.contains("(5 B)"), "{hidden_root}");
+    }
+
+    #[test]
     fn scans_and_renders_a_real_directory() {
         let dir = std::env::temp_dir().join(format!(
             "dirrs-render-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .map(|time| time.as_nanos())
                 .unwrap_or(0)
         ));

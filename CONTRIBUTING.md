@@ -31,8 +31,10 @@ cargo audit
 ## Making changes
 
 1. Keep scanning read-only, deterministic and panic-free on unusual paths.
-2. Never follow symbolic links during scanning.
-3. Keep `render_text` free of filesystem access.
+2. Keep symbolic links unfollowed by default; `Options::follow_symlinks` is
+   opt-in and must detect directory cycles without recursing forever.
+3. Keep `render_text_with` and the rest of the renderer free of filesystem
+   access.
 4. Add tests in the module they exercise with `#[cfg(test)] mod tests`.
 5. Update English and Spanish documentation together when behavior changes.
 6. Update `CHANGELOG.md` when user-visible behavior changes.
