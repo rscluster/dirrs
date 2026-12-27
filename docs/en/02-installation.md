@@ -15,7 +15,7 @@ Or add it to `Cargo.toml` manually:
 
 ```toml
 [dependencies]
-dirrs = "0.1.1"
+dirrs = "0.1.2"
 ```
 
 ## Local development
