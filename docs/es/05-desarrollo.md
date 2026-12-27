@@ -6,7 +6,8 @@
 - Comandos `cargo` estándar; sin herramientas de build externas ni
   dependencias.
 - El crate debe seguir siendo `std` puro, sin escrituras de archivos, acceso a
-  red ni código inseguro.
+  red ni código inseguro. `scan` y `visit` son de solo lectura y solo leen
+  metadatos y entradas de directorio del sistema de archivos.
 
 ## Estructura del repositorio
 
@@ -49,9 +50,11 @@ dirrs/
 ```
 
 - `src/lib.rs` exporta los módulos y reexporta la API pública.
-- `src/scan.rs` posee `Options`, `Metadata`, `Stats`, `ScanError`, `EntryKind`,
-  `Entry`, `Tree`, `MAX_DEPTH` y `scan`.
-- `src/render.rs` posee `Connectors` y `render_text`; nunca toca el sistema de
+- `src/scan.rs` posee `Options`, `SortBy`, `Truncation`, `Metadata`, `Stats`,
+  `ScanError`, `EntryKind`, `Entry`, `Tree`, `TreeIter`, `VisitEntry`,
+  `WalkSummary`, `MAX_DEPTH`, `scan` y `visit`.
+- `src/render.rs` posee `Connectors`, `SizeFormat`, `RenderOptions`,
+  `format_size`, `render_text` y `render_text_with`; nunca toca el sistema de
   archivos.
 - `src/platform/<os>/` contiene las reglas específicas del sistema de archivos
   del SO (detección de entradas ocultas) y expone los mismos helpers por
@@ -63,7 +66,9 @@ dirrs/
 - Los tests unitarios viven en bloques inline `#[cfg(test)] mod tests` en el
   módulo que prueban; el comportamiento específico de macOS y Windows se prueba
   dentro de sus módulos de plataforma bajo la compuerta del target
-  correspondiente.
+  correspondiente. El escaneo, filtrado, orden, límites, streaming y manejo de
+  enlaces se cubren en `src/scan.rs`; las opciones de renderizado y formateo se
+  cubren en `src/render.rs`.
 
 ## Comprobaciones locales
 
@@ -93,9 +98,19 @@ cargo doc --no-deps --open
 
 ## Convenciones
 
-- Mantener `scan` de solo lectura y sin seguir enlaces simbólicos.
-- Mantener el orden de entradas determinista (ordenar por nombre de archivo).
-- Mantener `render_text` sin IO para reutilizarlo con árboles propios.
+- Mantener `scan` y `visit` de solo lectura: nunca escribir archivos, usar la
+  red ni leer contenido de archivos. Los enlaces simbólicos se siguen solo
+  cuando `Options::follow_symlinks` está habilitado, y los ciclos de
+  directorios deben seguir siendo `ScanError` no fatales.
+- Mantener el orden de entradas determinista: nombre de archivo ascendente por
+  defecto, más el orden de `SortBy` seleccionado y la agrupación estable de
+  `dirs_first` dentro de cada grupo.
+- Mantener `scan` y `visit` alineados en filtrado, orden, límites, manejo de
+  enlaces y recolección de errores; el modo streaming no expone tamaños
+  recursivos de directorios.
+- Mantener `render_text` y `render_text_with` sin IO para reutilizarlos con
+  árboles propios; `render_text` sigue siendo un wrapper de compatibilidad
+  alrededor de `render_text_with`.
 - Mantener el crate sin dependencias y sin pánicos ante nombres inusuales.
 - Actualizar juntas la documentación en inglés y español.
 - Agregar tests unitarios para nuevas opciones y casos límite en el módulo

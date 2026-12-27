@@ -3,10 +3,12 @@
 
 //! Directory tree scanning.
 //!
-//! The scanner reads directory entries, sorts them deterministically by file
-//! name, skips hidden and configured directories, and never follows symbolic
-//! links. It performs no writes.
+//! The scanner reads directory entries, sorts them deterministically, skips
+//! hidden and configured directories, applies optional filters, and performs
+//! no writes. Symbolic links are reported as links unless
+//! [`Options::follow_symlinks`] is enabled.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -16,8 +18,43 @@ use std::time::SystemTime;
 /// Maximum directory nesting followed by [`scan`] as a safety bound.
 pub const MAX_DEPTH: usize = 64;
 
-/// Options controlling [`scan`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Ordering applied to entries at each directory level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortBy {
+    /// Ascending file name (the default).
+    #[default]
+    Name,
+    /// Descending size; directories use their platform metadata size before
+    /// any recursive total is computed.
+    Size,
+    /// Newest modification time first.
+    Modified,
+}
+
+/// Reason a traversal stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truncation {
+    /// `max_entries` was reached.
+    Entries,
+    /// `max_files` was reached.
+    Files,
+    /// `max_depth` was reached.
+    Depth,
+}
+
+impl Truncation {
+    /// Stable lowercase identifier for the truncation reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Entries => "entries",
+            Self::Files => "files",
+            Self::Depth => "depth",
+        }
+    }
+}
+
+/// Options controlling [`scan`] and [`visit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Include hidden entries: names starting with `.` and, on Windows, entries
     /// with the filesystem hidden attribute, or, on macOS, entries with the
@@ -32,8 +69,61 @@ pub struct Options {
     pub include_metadata: bool,
     /// Maximum number of listed entries; `None` means no entry limit.
     pub max_entries: Option<usize>,
+    /// Maximum number of listed regular files; `None` means no file limit.
+    pub max_files: Option<usize>,
+    /// Maximum entry depth (top-level entries are depth 1); `None` means no
+    /// depth limit. Defaults to `Some(MAX_DEPTH)`.
+    pub max_depth: Option<usize>,
     /// Directory names that are not descended into or listed.
     pub skip_dirs: Vec<String>,
+    /// When non-empty, only non-directory entries with one of these case-
+    /// insensitive extensions are listed. A leading dot is optional.
+    pub include_extensions: Vec<String>,
+    /// Non-directory entries with one of these case-insensitive extensions
+    /// are omitted. A leading dot is optional.
+    pub exclude_extensions: Vec<String>,
+    /// Glob patterns (`*`, `?`) matched against non-directory entry names.
+    /// When non-empty, only matching non-directory entries are listed.
+    pub include_names: Vec<String>,
+    /// Glob patterns (`*`, `?`) matched against entry names. Matching files
+    /// and symbolic links are omitted; matching directories are pruned.
+    pub exclude_names: Vec<String>,
+    /// Minimum size in bytes for regular/followed files (inclusive).
+    pub min_size: Option<u64>,
+    /// Maximum size in bytes for regular/followed files (inclusive).
+    pub max_size: Option<u64>,
+    /// Entry ordering at each directory level.
+    pub sort: SortBy,
+    /// Place directories before files at each level, preserving the selected
+    /// ordering inside each group.
+    pub dirs_first: bool,
+    /// Follow symbolic links to directories and files. Directory cycles are
+    /// detected and reported as non-fatal errors.
+    pub follow_symlinks: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            dirs_only: false,
+            include_sizes: false,
+            include_metadata: false,
+            max_entries: None,
+            max_files: None,
+            max_depth: Some(MAX_DEPTH),
+            skip_dirs: Vec::new(),
+            include_extensions: Vec::new(),
+            exclude_extensions: Vec::new(),
+            include_names: Vec::new(),
+            exclude_names: Vec::new(),
+            min_size: None,
+            max_size: None,
+            sort: SortBy::Name,
+            dirs_first: false,
+            follow_symlinks: false,
+        }
+    }
 }
 
 /// Portable metadata extracted from a filesystem entry.
@@ -118,6 +208,14 @@ impl ScanError {
             message: error.to_string(),
         }
     }
+
+    fn cycle(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            kind: io::ErrorKind::Other,
+            message: "symbolic link cycle detected".to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ScanError {
@@ -162,7 +260,8 @@ pub struct Entry {
     pub size: Option<u64>,
     /// Portable metadata when [`Options::include_metadata`] is enabled.
     pub metadata: Option<Metadata>,
-    /// Symbolic link target when [`EntryKind::Symlink`].
+    /// Symbolic link target when the entry was reached through a link and the
+    /// target can be read.
     pub target: Option<PathBuf>,
     /// Children for directory entries.
     pub children: Vec<Entry>,
@@ -231,8 +330,10 @@ pub struct Tree {
     pub entries: Vec<Entry>,
     /// Number of entries listed across the whole tree (root excluded).
     pub count: usize,
-    /// Whether visible entries were omitted by the entry or depth limit.
+    /// Whether visible entries were omitted by an entry, file or depth limit.
     pub truncated: bool,
+    /// First limit that caused truncation.
+    pub truncated_by: Option<Truncation>,
     /// Metadata of the root directory when [`Options::include_metadata`] is
     /// enabled.
     pub metadata: Option<Metadata>,
@@ -271,164 +372,757 @@ impl Tree {
         }
         depth(&self.entries, 0)
     }
+
+    /// Pre-order iterator over every listed entry.
+    pub fn iter(&self) -> TreeIter<'_> {
+        TreeIter::new(&self.entries)
+    }
+
+    /// Iterator over listed regular/followed files.
+    pub fn files(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.iter().filter(|entry| entry.is_file())
+    }
+
+    /// Iterator over listed directories.
+    pub fn directories(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.iter().filter(|entry| entry.is_dir())
+    }
+
+    /// Iterator over listed symbolic links.
+    pub fn symlinks(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.iter().filter(|entry| entry.is_symlink())
+    }
+
+    /// Finds an entry by root-relative path using `/` separators.
+    pub fn find(&self, relative: &str) -> Option<&Entry> {
+        let normalized = relative
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string();
+        if normalized.is_empty() {
+            return None;
+        }
+        self.iter().find(|entry| entry.relative == normalized)
+    }
+
+    /// Counts listed files by lowercase extension; files without an extension
+    /// are skipped.
+    pub fn extension_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for entry in self.files() {
+            if let Some(extension) = Path::new(&entry.name)
+                .extension()
+                .and_then(|value| value.to_str())
+            {
+                let extension = extension.to_ascii_lowercase();
+                *counts.entry(extension).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+}
+
+impl<'a> IntoIterator for &'a Tree {
+    type Item = &'a Entry;
+    type IntoIter = TreeIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Pre-order iterator returned by [`Tree::iter`].
+pub struct TreeIter<'a> {
+    stack: Vec<&'a Entry>,
+}
+
+impl<'a> TreeIter<'a> {
+    fn new(entries: &'a [Entry]) -> Self {
+        let mut stack = Vec::with_capacity(entries.len());
+        for entry in entries.iter().rev() {
+            stack.push(entry);
+        }
+        Self { stack }
+    }
+}
+
+impl<'a> Iterator for TreeIter<'a> {
+    type Item = &'a Entry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.stack.pop()?;
+        for child in entry.children.iter().rev() {
+            self.stack.push(child);
+        }
+        Some(entry)
+    }
+}
+
+/// One entry delivered by [`visit`] in pre-order.
+#[derive(Debug)]
+pub struct VisitEntry<'a> {
+    pub name: &'a str,
+    pub path: &'a Path,
+    pub relative: &'a str,
+    pub kind: EntryKind,
+    /// Entry depth; top-level entries have depth 1.
+    pub depth: usize,
+    /// Whether this entry is the last child of its parent.
+    pub is_last: bool,
+    /// For each ancestor from the outermost to the immediate parent, whether
+    /// that ancestor was the last child of its own parent.
+    pub ancestors_last: &'a [bool],
+    /// Size in bytes for regular/followed files when
+    /// [`Options::include_sizes`] is enabled. Directory recursive totals are
+    /// not available while streaming.
+    pub size: Option<u64>,
+    pub metadata: Option<&'a Metadata>,
+    pub target: Option<&'a Path>,
+}
+
+/// Summary returned by [`visit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkSummary {
+    /// Number of entries delivered to the visitor.
+    pub count: usize,
+    /// Counts and byte totals of delivered entries.
+    pub stats: Stats,
+    /// Whether an entry, file or depth limit omitted visible entries.
+    pub truncated: bool,
+    /// First limit that caused truncation.
+    pub truncated_by: Option<Truncation>,
+    /// Metadata of the root when [`Options::include_metadata`] is enabled.
+    pub metadata: Option<Metadata>,
+    /// Non-fatal traversal errors.
+    pub errors: Vec<ScanError>,
+}
+
+struct Candidate {
+    name: String,
+    path: PathBuf,
+    relative: String,
+    kind: EntryKind,
+    is_dir: bool,
+    size: Option<u64>,
+    metadata: Option<Metadata>,
+    target: Option<PathBuf>,
+    raw_metadata: Option<fs::Metadata>,
 }
 
 struct State<'a> {
     options: &'a Options,
-    remaining: Option<usize>,
+    remaining_entries: Option<usize>,
+    remaining_files: Option<usize>,
     count: usize,
+    stats: Stats,
     truncated: bool,
+    truncated_by: Option<Truncation>,
+    stop: bool,
     errors: Vec<ScanError>,
+    ancestors: Vec<PathBuf>,
+    ancestors_last: Vec<bool>,
+}
+
+impl<'a> State<'a> {
+    fn new(options: &'a Options, root: &Path) -> Self {
+        let ancestors = if options.follow_symlinks {
+            vec![fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())]
+        } else {
+            Vec::new()
+        };
+        Self {
+            options,
+            remaining_entries: options.max_entries,
+            remaining_files: options.max_files,
+            count: 0,
+            stats: Stats::default(),
+            truncated: false,
+            truncated_by: None,
+            stop: false,
+            errors: Vec::new(),
+            ancestors,
+            ancestors_last: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, reason: Truncation) {
+        self.truncated = true;
+        if self.truncated_by.is_none() {
+            self.truncated_by = Some(reason);
+        }
+    }
+
+    fn accept(&mut self, kind: EntryKind, size: Option<u64>) {
+        self.count += 1;
+        match kind {
+            EntryKind::Directory => self.stats.directories += 1,
+            EntryKind::Symlink => self.stats.symlinks += 1,
+            EntryKind::File => {
+                self.stats.files += 1;
+                self.stats.bytes = match (self.stats.bytes, size) {
+                    (Some(total), Some(size)) => total.checked_add(size),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    fn limits_reached(&mut self, kind: EntryKind) -> bool {
+        if self.remaining_entries == Some(0) {
+            self.mark(Truncation::Entries);
+            self.stop = true;
+            return true;
+        }
+        if kind == EntryKind::File && self.remaining_files == Some(0) {
+            self.mark(Truncation::Files);
+            self.stop = true;
+            return true;
+        }
+        if let Some(remaining) = self.remaining_entries.as_mut() {
+            *remaining -= 1;
+        }
+        if kind == EntryKind::File
+            && let Some(remaining) = self.remaining_files.as_mut()
+        {
+            *remaining -= 1;
+        }
+        false
+    }
 }
 
 /// Scans `root` recursively and returns its directory tree.
 ///
-/// Entries are sorted by file name. Hidden entries are skipped unless
-/// [`Options::hidden`] is set, directory names listed in
-/// [`Options::skip_dirs`] are omitted, and symbolic links are reported as
-/// [`EntryKind::Symlink`] without being followed. Non-fatal child errors are
-/// collected in [`Tree::errors`]. Returns an error when `root` is missing, not
-/// a directory or cannot be read.
+/// Entries are sorted according to [`Options::sort`] (by default, file name).
+/// Hidden entries are skipped unless [`Options::hidden`] is set, directory
+/// names listed in [`Options::skip_dirs`] are omitted, optional filters are
+/// applied, and symbolic links are reported as [`EntryKind::Symlink`] without
+/// being followed unless [`Options::follow_symlinks`] is set. Non-fatal child
+/// errors are collected in [`Tree::errors`]. Returns an error when `root` is
+/// missing, not a directory or cannot be read.
 pub fn scan(root: &Path, options: &Options) -> io::Result<Tree> {
+    validate_root(root)?;
+    let metadata = if options.include_metadata {
+        Some(Metadata::from_std(&fs::metadata(root)?))
+    } else {
+        None
+    };
+    let mut state = State::new(options, root);
+    let entries = scan_dir(root, "", 1, &mut state);
+    Ok(Tree {
+        root: root.to_path_buf(),
+        entries,
+        count: state.count,
+        truncated: state.truncated,
+        truncated_by: state.truncated_by,
+        metadata,
+        errors: state.errors,
+    })
+}
+
+/// Visits `root` in pre-order without building an owned [`Tree`].
+///
+/// This is the streaming companion to [`scan`]: it shares filtering, sorting,
+/// limits, symlink handling and error collection, and delivers each listed
+/// entry to `visitor` as it is discovered. Directory recursive sizes are not
+/// available in streaming mode; [`VisitEntry::size`] carries file sizes when
+/// [`Options::include_sizes`] is enabled.
+pub fn visit<F>(root: &Path, options: &Options, mut visitor: F) -> io::Result<WalkSummary>
+where
+    F: FnMut(&VisitEntry<'_>),
+{
+    validate_root(root)?;
+    let metadata = if options.include_metadata {
+        Some(Metadata::from_std(&fs::metadata(root)?))
+    } else {
+        None
+    };
+    let mut state = State::new(options, root);
+    visit_dir(root, "", 1, &mut state, &mut visitor);
+    Ok(WalkSummary {
+        count: state.count,
+        stats: state.stats,
+        truncated: state.truncated,
+        truncated_by: state.truncated_by,
+        metadata,
+        errors: state.errors,
+    })
+}
+
+fn validate_root(root: &Path) -> io::Result<()> {
     if !root.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
             format!("'{}' is not a directory", root.display()),
         ));
     }
-    let metadata = if options.include_metadata {
-        Some(Metadata::from_std(&fs::metadata(root)?))
-    } else {
-        None
-    };
     let _ = fs::read_dir(root)?;
-    let mut state = State {
-        options,
-        remaining: options.max_entries,
-        count: 0,
-        truncated: false,
-        errors: Vec::new(),
-    };
-    let entries = scan_dir(root, "", 0, &mut state);
-    Ok(Tree {
-        root: root.to_path_buf(),
-        entries,
-        count: state.count,
-        truncated: state.truncated,
-        metadata,
-        errors: state.errors,
-    })
+    Ok(())
 }
 
 fn scan_dir(dir: &Path, relative_prefix: &str, depth: usize, state: &mut State<'_>) -> Vec<Entry> {
-    if depth > MAX_DEPTH {
-        state.truncated = true;
+    if state.options.max_depth.is_some_and(|max| depth > max) {
+        if dir_has_candidate(dir, state.options) {
+            state.mark(Truncation::Depth);
+        }
         return Vec::new();
     }
-    let read_dir = match fs::read_dir(dir) {
-        Ok(read_dir) => read_dir,
-        Err(error) => {
-            state.errors.push(ScanError::from_io(dir, &error));
-            return Vec::new();
-        }
-    };
-    let mut raw: Vec<_> = read_dir.flatten().collect();
-    raw.sort_by_key(|entry| entry.file_name());
+    let candidates = prepare_dir(dir, relative_prefix, state.options, &mut state.errors);
     let mut entries = Vec::new();
-    for dir_entry in raw {
-        if state.truncated {
+    for candidate in candidates {
+        if state.stop {
             break;
         }
-        let name = dir_entry.file_name().to_string_lossy().to_string();
-        if !state.options.hidden && crate::platform::is_hidden(&name, &dir_entry) {
-            continue;
-        }
-        let file_type = match dir_entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                state
-                    .errors
-                    .push(ScanError::from_io(&dir_entry.path(), &error));
-                continue;
-            }
-        };
-        let is_dir = file_type.is_dir();
-        if is_dir && state.options.skip_dirs.iter().any(|skip| skip == &name) {
-            continue;
-        }
-        if state.options.dirs_only && !is_dir {
-            continue;
-        }
-        if state.remaining == Some(0) {
-            state.truncated = true;
+        if state.limits_reached(candidate.kind) {
             break;
         }
-        if let Some(remaining) = state.remaining.as_mut() {
-            *remaining -= 1;
-        }
-        let relative = if relative_prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative_prefix}/{name}")
-        };
-        let path = dir_entry.path();
-        let kind = if is_dir {
-            EntryKind::Directory
-        } else if file_type.is_symlink() {
-            EntryKind::Symlink
-        } else {
-            EntryKind::File
-        };
-        let raw_metadata = if state.options.include_sizes || state.options.include_metadata {
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) => Some(metadata),
-                Err(error) => {
-                    state.errors.push(ScanError::from_io(&path, &error));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let path = candidate.path.clone();
+        let relative = candidate.relative.clone();
+        let kind = candidate.kind;
+        let size = candidate.size;
+        let target = candidate.target.clone();
+        let metadata = candidate.metadata.clone();
+        state.accept(kind, size);
         let mut entry = Entry {
-            name,
+            name: candidate.name,
             path: path.clone(),
             relative: relative.clone(),
             kind,
-            size: None,
-            metadata: if state.options.include_metadata {
-                raw_metadata.as_ref().map(Metadata::from_std)
+            size: if state.options.include_sizes && kind == EntryKind::File {
+                size
             } else {
                 None
             },
-            target: None,
+            metadata,
+            target,
             children: Vec::new(),
         };
-        match kind {
-            EntryKind::Directory => {
-                state.count += 1;
-                entry.children = scan_dir(&path, &relative, depth + 1, state);
-                if state.options.include_sizes {
-                    entry.size = directory_size(&entry.children);
-                }
-            }
-            EntryKind::File => {
-                if state.options.include_sizes {
-                    entry.size = raw_metadata.as_ref().map(|metadata| metadata.len());
-                }
-                state.count += 1;
-            }
-            EntryKind::Symlink => {
-                match fs::read_link(&path) {
-                    Ok(target) => entry.target = Some(target),
-                    Err(error) => state.errors.push(ScanError::from_io(&path, &error)),
-                }
-                state.count += 1;
+        if kind == EntryKind::Directory {
+            entry.children = descend_scan(&path, &relative, depth + 1, state);
+            if state.options.include_sizes {
+                entry.size = directory_size(&entry.children);
             }
         }
         entries.push(entry);
     }
     entries
+}
+
+fn visit_dir<F>(
+    dir: &Path,
+    relative_prefix: &str,
+    depth: usize,
+    state: &mut State<'_>,
+    visitor: &mut F,
+) where
+    F: FnMut(&VisitEntry<'_>),
+{
+    if state.options.max_depth.is_some_and(|max| depth > max) {
+        if dir_has_candidate(dir, state.options) {
+            state.mark(Truncation::Depth);
+        }
+        return;
+    }
+    let candidates = prepare_dir(dir, relative_prefix, state.options, &mut state.errors);
+    let total = candidates.len();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if state.stop {
+            break;
+        }
+        if state.limits_reached(candidate.kind) {
+            break;
+        }
+        let is_last = index + 1 == total;
+        state.accept(candidate.kind, candidate.size);
+        {
+            let entry = VisitEntry {
+                name: &candidate.name,
+                path: &candidate.path,
+                relative: &candidate.relative,
+                kind: candidate.kind,
+                depth,
+                is_last,
+                ancestors_last: &state.ancestors_last,
+                size: if state.options.include_sizes && candidate.kind == EntryKind::File {
+                    candidate.size
+                } else {
+                    None
+                },
+                metadata: candidate.metadata.as_ref(),
+                target: candidate.target.as_deref(),
+            };
+            visitor(&entry);
+        }
+        if candidate.kind == EntryKind::Directory {
+            state.ancestors_last.push(is_last);
+            descend_visit(
+                &candidate.path,
+                &candidate.relative,
+                depth + 1,
+                state,
+                visitor,
+            );
+            state.ancestors_last.pop();
+        }
+    }
+}
+
+fn descend_scan(
+    path: &Path,
+    relative: &str,
+    next_depth: usize,
+    state: &mut State<'_>,
+) -> Vec<Entry> {
+    if state.options.follow_symlinks {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if state
+            .ancestors
+            .iter()
+            .any(|ancestor| ancestor == &canonical)
+        {
+            state.errors.push(ScanError::cycle(path));
+            return Vec::new();
+        }
+        state.ancestors.push(canonical);
+        let children = scan_dir(path, relative, next_depth, state);
+        state.ancestors.pop();
+        children
+    } else {
+        scan_dir(path, relative, next_depth, state)
+    }
+}
+
+fn descend_visit<F>(
+    path: &Path,
+    relative: &str,
+    next_depth: usize,
+    state: &mut State<'_>,
+    visitor: &mut F,
+) where
+    F: FnMut(&VisitEntry<'_>),
+{
+    if state.options.follow_symlinks {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if state
+            .ancestors
+            .iter()
+            .any(|ancestor| ancestor == &canonical)
+        {
+            state.errors.push(ScanError::cycle(path));
+            return;
+        }
+        state.ancestors.push(canonical);
+        visit_dir(path, relative, next_depth, state, visitor);
+        state.ancestors.pop();
+    } else {
+        visit_dir(path, relative, next_depth, state, visitor);
+    }
+}
+
+fn prepare_dir(
+    dir: &Path,
+    relative_prefix: &str,
+    options: &Options,
+    errors: &mut Vec<ScanError>,
+) -> Vec<Candidate> {
+    let read_dir = match fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) => {
+            errors.push(ScanError::from_io(dir, &error));
+            return Vec::new();
+        }
+    };
+    let mut raw = Vec::new();
+    for item in read_dir {
+        match item {
+            Ok(entry) => raw.push(entry),
+            Err(error) => errors.push(ScanError::from_io(dir, &error)),
+        }
+    }
+    raw.sort_by_key(|entry| entry.file_name());
+    let needs_metadata = options.include_sizes
+        || options.include_metadata
+        || options.sort != SortBy::Name
+        || options.min_size.is_some()
+        || options.max_size.is_some();
+    let mut candidates = Vec::new();
+    for dir_entry in raw {
+        let name = dir_entry.file_name().to_string_lossy().to_string();
+        if !options.hidden && crate::platform::is_hidden(&name, &dir_entry) {
+            continue;
+        }
+        let file_type = match dir_entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                errors.push(ScanError::from_io(&dir_entry.path(), &error));
+                continue;
+            }
+        };
+        let path = dir_entry.path();
+        let relative = if relative_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative_prefix}/{name}")
+        };
+        let raw_symlink = file_type.is_symlink();
+        let mut target = None;
+        let mut followed_metadata = None;
+        if raw_symlink {
+            match fs::read_link(&path) {
+                Ok(value) => target = Some(value),
+                Err(error) => errors.push(ScanError::from_io(&path, &error)),
+            }
+            if options.follow_symlinks
+                && let Ok(metadata) = fs::metadata(&path)
+            {
+                followed_metadata = Some(metadata);
+            }
+        }
+        let kind = if let Some(metadata) = &followed_metadata {
+            if metadata.is_dir() {
+                EntryKind::Directory
+            } else if metadata.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Symlink
+            }
+        } else if file_type.is_dir() {
+            EntryKind::Directory
+        } else if raw_symlink {
+            EntryKind::Symlink
+        } else {
+            EntryKind::File
+        };
+        let raw_metadata = if needs_metadata {
+            if let Some(metadata) = followed_metadata {
+                Some(metadata)
+            } else {
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) => {
+                        errors.push(ScanError::from_io(&path, &error));
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let is_dir = kind == EntryKind::Directory;
+        if is_dir {
+            if options.skip_dirs.iter().any(|skip| skip == &name) {
+                continue;
+            }
+            if matches_any(&options.exclude_names, &name) {
+                continue;
+            }
+        } else {
+            if options.dirs_only {
+                continue;
+            }
+            if matches_any(&options.exclude_names, &name) {
+                continue;
+            }
+            if !options.include_names.is_empty() && !matches_any(&options.include_names, &name) {
+                continue;
+            }
+            if !extension_allowed(&name, options) {
+                continue;
+            }
+            if options.min_size.is_some() || options.max_size.is_some() {
+                if kind != EntryKind::File {
+                    continue;
+                }
+                let Some(size) = raw_metadata.as_ref().map(|metadata| metadata.len()) else {
+                    continue;
+                };
+                if options.min_size.is_some_and(|minimum| size < minimum) {
+                    continue;
+                }
+                if options.max_size.is_some_and(|maximum| size > maximum) {
+                    continue;
+                }
+            }
+        }
+        let size = if options.include_sizes && kind == EntryKind::File {
+            raw_metadata.as_ref().map(|metadata| metadata.len())
+        } else {
+            None
+        };
+        let metadata = if options.include_metadata {
+            raw_metadata.as_ref().map(Metadata::from_std)
+        } else {
+            None
+        };
+        candidates.push(Candidate {
+            name,
+            path,
+            relative,
+            kind,
+            is_dir,
+            size,
+            metadata,
+            target,
+            raw_metadata: if options.sort != SortBy::Name {
+                raw_metadata
+            } else {
+                None
+            },
+        });
+    }
+    if options.sort != SortBy::Name || options.dirs_first {
+        candidates.sort_by(|left, right| compare_candidates(left, right, options));
+    }
+    candidates
+}
+
+fn compare_candidates(
+    left: &Candidate,
+    right: &Candidate,
+    options: &Options,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if options.dirs_first {
+        let order = right.is_dir.cmp(&left.is_dir);
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    match options.sort {
+        SortBy::Name => left.name.cmp(&right.name),
+        SortBy::Size => {
+            let left_size = left
+                .raw_metadata
+                .as_ref()
+                .map_or(0, |metadata| metadata.len());
+            let right_size = right
+                .raw_metadata
+                .as_ref()
+                .map_or(0, |metadata| metadata.len());
+            right_size
+                .cmp(&left_size)
+                .then_with(|| left.name.cmp(&right.name))
+        }
+        SortBy::Modified => {
+            let left_time = left
+                .raw_metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok());
+            let right_time = right
+                .raw_metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok());
+            right_time
+                .cmp(&left_time)
+                .then_with(|| left.name.cmp(&right.name))
+        }
+    }
+}
+
+fn dir_has_candidate(dir: &Path, options: &Options) -> bool {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if !options.hidden && crate::platform::is_hidden(&name, &item) {
+            continue;
+        }
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        let is_dir = file_type.is_dir();
+        if is_dir {
+            if options.skip_dirs.iter().any(|skip| skip == &name) {
+                continue;
+            }
+            if matches_any(&options.exclude_names, &name) {
+                continue;
+            }
+        } else {
+            if options.dirs_only {
+                continue;
+            }
+            if matches_any(&options.exclude_names, &name) {
+                continue;
+            }
+            if !options.include_names.is_empty() && !matches_any(&options.include_names, &name) {
+                continue;
+            }
+            if !extension_allowed(&name, options) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn extension_allowed(name: &str, options: &Options) -> bool {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    if !options.include_extensions.is_empty() {
+        let Some(extension) = extension.as_deref() else {
+            return false;
+        };
+        if !options
+            .include_extensions
+            .iter()
+            .any(|wanted| normalize_extension(wanted) == extension)
+        {
+            return false;
+        }
+    }
+    if let Some(extension) = extension.as_deref()
+        && options
+            .exclude_extensions
+            .iter()
+            .any(|excluded| normalize_extension(excluded) == extension)
+    {
+        return false;
+    }
+    true
+}
+
+fn normalize_extension(value: &str) -> String {
+    value.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn matches_any(patterns: &[String], text: &str) -> bool {
+    patterns.iter().any(|pattern| glob_matches(pattern, text))
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let mut pattern_index = 0;
+    let mut text_index = 0;
+    let mut star = None;
+    let mut star_text = 0;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_text = text_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_text += 1;
+            text_index = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 fn directory_size(children: &[Entry]) -> Option<u64> {
@@ -485,6 +1179,7 @@ mod tests {
         let tree = scan(&dir, &options).expect("scan");
         assert_eq!(tree.root, dir);
         assert!(!tree.truncated);
+        assert_eq!(tree.truncated_by, None);
         assert_eq!(tree.count, 6);
         let names: Vec<&str> = tree
             .entries
@@ -544,6 +1239,7 @@ mod tests {
         let tree = scan(&dir, &options).expect("scan");
         assert_eq!(tree.count, 2);
         assert!(tree.truncated);
+        assert_eq!(tree.truncated_by, Some(Truncation::Entries));
         assert_eq!(tree.entries[0].size, Some(5));
 
         let options = Options {
@@ -602,6 +1298,7 @@ mod tests {
         assert!(tree.is_empty());
         assert_eq!(tree.count, 0);
         assert!(tree.truncated);
+        assert_eq!(tree.truncated_by, Some(Truncation::Entries));
         fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
@@ -637,6 +1334,142 @@ mod tests {
             message: "permission denied".to_string(),
         };
         assert_eq!(error.to_string(), "/tmp/x: permission denied");
+    }
+
+    #[test]
+    fn filters_by_extension_name_and_size() {
+        let dir = sample_tree();
+        let options = Options {
+            include_extensions: vec![".RS".to_string(), "txt".to_string()],
+            exclude_names: vec!["b.*".to_string()],
+            min_size: Some(5),
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let tree = scan(&dir, &options).expect("scan");
+        assert!(tree.find("a.txt").is_some());
+        assert!(tree.find("src/main.rs").is_some());
+        assert!(tree.find("src/nested/b.txt").is_none());
+        assert!(tree.stats().bytes.is_none());
+        let file_names: Vec<&str> = tree.files().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(file_names, vec!["a.txt", "main.rs"]);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn sorts_by_size_and_modified_with_dirs_first() {
+        let dir = sample_tree();
+        let options = Options {
+            include_sizes: true,
+            sort: SortBy::Size,
+            dirs_first: true,
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let tree = scan(&dir, &options).expect("scan");
+        assert!(tree.entries[0].is_dir());
+        let last_dir = tree
+            .entries
+            .iter()
+            .rposition(|entry| entry.is_dir())
+            .expect("directory entries");
+        let first_file = tree
+            .entries
+            .iter()
+            .position(|entry| entry.is_file())
+            .expect("file entries");
+        assert!(last_dir < first_file);
+        let modified = Options {
+            sort: SortBy::Modified,
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let tree = scan(&dir, &modified).expect("scan");
+        assert_eq!(tree.count, 6);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn limits_files_and_depth_and_supports_helpers() {
+        let dir = sample_tree();
+        let options = Options {
+            max_files: Some(1),
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let tree = scan(&dir, &options).expect("scan");
+        assert!(tree.truncated);
+        assert_eq!(tree.truncated_by, Some(Truncation::Files));
+        assert_eq!(tree.stats().files, 1);
+
+        let shallow = scan(
+            &dir,
+            &Options {
+                max_depth: Some(1),
+                skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+                ..Options::default()
+            },
+        )
+        .expect("scan");
+        assert!(shallow.truncated);
+        assert_eq!(shallow.truncated_by, Some(Truncation::Depth));
+        assert_eq!(shallow.max_depth(), 1);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn provides_iterators_find_and_extension_counts() {
+        let dir = sample_tree();
+        let tree = scan(
+            &dir,
+            &Options {
+                skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+                ..Options::default()
+            },
+        )
+        .expect("scan");
+        assert_eq!(tree.iter().count(), tree.count);
+        assert_eq!(tree.directories().count(), 3);
+        assert_eq!(tree.files().count(), 3);
+        assert_eq!(
+            tree.find("src/main.rs").map(|entry| entry.name.as_str()),
+            Some("main.rs")
+        );
+        assert_eq!(tree.find("missing"), None);
+        let counts = tree.extension_counts();
+        assert_eq!(counts.get("txt"), Some(&2));
+        assert_eq!(counts.get("rs"), Some(&1));
+        assert_eq!((&tree).into_iter().count(), tree.count);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn streams_entries_like_scan() {
+        let dir = sample_tree();
+        let options = Options {
+            include_sizes: true,
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let mut entries = Vec::new();
+        let summary = visit(&dir, &options, |entry| {
+            entries.push((
+                entry.name.to_string(),
+                entry.relative.to_string(),
+                entry.kind,
+                entry.depth,
+                entry.is_last,
+            ));
+        })
+        .expect("visit");
+        let tree = scan(&dir, &options).expect("scan");
+        assert_eq!(summary.count, tree.count);
+        assert_eq!(summary.stats, tree.stats());
+        assert_eq!(entries.len(), tree.count);
+        assert_eq!(entries[0].0, "a.txt");
+        assert_eq!(entries[0].3, 1);
+        assert_eq!(summary.truncated, tree.truncated);
+        fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[cfg(windows)]
@@ -717,6 +1550,33 @@ mod tests {
         assert!(link.is_symlink());
         assert_eq!(link.target.as_deref(), Some(Path::new("src")));
         assert!(link.children.is_empty());
+        fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_symlinks_and_reports_cycles() {
+        let dir = sample_tree();
+        std::os::unix::fs::symlink("src", dir.join("link-to-src")).expect("symlink");
+        std::os::unix::fs::symlink("..", dir.join("src/loop")).expect("loop");
+        let options = Options {
+            follow_symlinks: true,
+            skip_dirs: vec!["target".to_string(), ".hidden-dir".to_string()],
+            ..Options::default()
+        };
+        let tree = scan(&dir, &options).expect("scan");
+        let link = tree
+            .entries
+            .iter()
+            .find(|entry| entry.name == "link-to-src")
+            .expect("symlink entry");
+        assert_eq!(link.kind, EntryKind::Directory);
+        assert_eq!(link.children.len(), 3);
+        assert!(
+            tree.errors
+                .iter()
+                .any(|error| error.message.contains("cycle"))
+        );
         fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 }

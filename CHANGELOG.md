@@ -2,6 +2,54 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- New `Options` fields: `max_files` (regular/followed file limit),
+  `max_depth` (defaults to `Some(MAX_DEPTH)`; `None` means unlimited),
+  `include_extensions` / `exclude_extensions` (case-insensitive, optional
+  leading dot), `include_names` / `exclude_names` (glob `*` and `?`;
+  `include_names` applies to non-directory entries and `exclude_names` prunes
+  matching directories), inclusive file byte bounds `min_size` / `max_size`,
+  `sort: SortBy` (`Name` default, `Size` descending, `Modified` newest first),
+  `dirs_first` (stable grouping within each level) and `follow_symlinks` (off
+  by default).
+- `SortBy` and `Truncation` enums; `Truncation::{Entries, Files, Depth}`
+  exposes `as_str()`. `Tree::truncated_by: Option<Truncation>` records the
+  first limit that caused truncation.
+- Streaming API `visit(root, options, visitor) -> io::Result<WalkSummary>`
+  with pre-order `VisitEntry` (`name`, `path`, `relative`, `kind`, `depth`,
+  `is_last`, `ancestors_last`, `size`, `metadata`, `target`), `WalkSummary`
+  (`count`, `stats`, `truncated`, `truncated_by`, `metadata`, `errors`) and
+  the same filtering, sorting, limits, symlink handling and error collection
+  as `scan`. Directory recursive sizes are not available in streaming mode.
+- `Tree` helpers `iter()` / `TreeIter`, `IntoIterator for &Tree`, `files()`,
+  `directories()`, `symlinks()`, `find(relative)` and `extension_counts()`.
+- Rendering API `render_text_with(tree, &RenderOptions)` with `RenderOptions`
+  (`connectors`, `root_label`, `show_root`, `show_sizes`, `size_format`,
+  `dirs_first`), `SizeFormat::{Human, Bytes}` and `format_size(bytes, format)`.
+  `render_text` remains a compatibility wrapper around `render_text_with`.
+
+### Changed
+
+- `scan` now bounds depth through `Options::max_depth`, which defaults to
+  `Some(MAX_DEPTH)` (`64`). Depth is entry depth with top-level entries at
+  depth `1`; `None` removes the depth limit.
+- `Options::sort` selects per-level ordering and `dirs_first` places
+  directories before files while preserving the selected order within each
+  group. Size sorting uses platform metadata for directories before recursive
+  totals are computed, and `Size` / `Modified` break ties by file name.
+- Symbolic links are still reported without being followed by default, but can
+  be followed with `Options::follow_symlinks`. Followed links are classified by
+  their target, retain `target`, and directory cycles are reported as
+  non-fatal `ScanError` values instead of recursing.
+- `render_text_with` supports configurable root labels, root/size visibility,
+  size formatting and stable directories-first rendering; truncation rendering
+  still appends `... truncated at N entries`.
+- Documentation was updated for the new options, limits, streaming API, tree
+  helpers and rendering API in English and Spanish.
+
 ## [0.1.1] - 2026-12-22
 
 ### Changed

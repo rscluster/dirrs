@@ -29,9 +29,13 @@ code:
 - panics, integer overflows or out-of-bounds indexing triggered by unusual
   paths, names or symlink targets;
 - symlink loops or traversal outside the requested root (symbolic links are
-  reported and never followed);
+  reported without being followed by default; `Options::follow_symlinks` is
+  opt-in, classifies entries by target and reports directory cycles without
+  recursing);
 - excessive CPU, memory or output consumption on large or deep trees
-  (`Options::max_entries` and `MAX_DEPTH` provide bounds);
+  (`Options::max_entries`, `Options::max_files`, `Options::max_depth` and
+  `MAX_DEPTH` provide opt-in bounds; unlimited settings are explicit caller
+  choices);
 - incorrect tree results relied on by callers that need stricter guarantees.
 
 The crate is a directory tree inspection library, not a sandbox or access
